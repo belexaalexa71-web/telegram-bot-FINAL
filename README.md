@@ -1,15 +1,16 @@
-# TRINTOPE Bot v3.1 Auto Price
+# TRINTOPE Bot v3.2 Launch Mode + Price Alerts
 
 Official TRINTOPE Telegram bot with:
 
 - private user menu
 - group silent mode
 - admin panel in Telegram
-- contract setup from Telegram
-- automatic DEXScreener pair detection
+- Auto Contract Setup through DEXScreener
 - automatic chart/buy link detection
 - live price, liquidity, volume, market cap
 - automatic periodic price refresh
+- Launch Mode
+- owner price alerts for big price moves
 
 ## Required Railway variables
 
@@ -38,8 +39,7 @@ Open the bot in private chat:
 Recommended launch flow:
 
 1. Press `Auto Contract Setup`.
-2. Send contract address.
-3. If known, send chain and contract together:
+2. Send contract address, or chain + contract:
 
 ```text
 solana CONTRACT_ADDRESS
@@ -47,40 +47,32 @@ bsc 0xCONTRACT_ADDRESS
 base 0xCONTRACT_ADDRESS
 ```
 
-The bot will try to find the best DEX pair through DEXScreener and automatically save:
+3. Press `Launch Mode`.
 
-- chain
-- pair address
-- token name/symbol
-- chart link
-- buy link
-- price
-- liquidity
-- volume
-- market cap
-
-## Useful admin commands
+Launch Mode automatically sets:
 
 ```text
-/myid
-/admin
-/autocontract <contract>
-/autocontract solana <contract>
-/refreshprice
-/setcontract <contract>
-/setchain solana
-/settings
+Status = LIVE
+Auto Price = ON
+Price Alerts = ON
 ```
 
-## User commands
+## Price alerts
+
+Price alerts are sent to `OWNER_ID` when price moves from the last alert baseline by the configured threshold.
+
+Default thresholds:
 
 ```text
-/start
-/price
-/chart
-/buy
-/links
-/help
+Up: 10%
+Down: 10%
+```
+
+You can edit them in Admin Panel:
+
+```text
+Alert Up %
+Alert Down %
 ```
 
 ## Important

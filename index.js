@@ -37,6 +37,12 @@ const DEFAULTS = {
   token_name: '',
   token_symbol: '',
   auto_price: 'on',
+  launch_mode: 'off',
+  price_alerts: 'off',
+  alert_up_percent: '10',
+  alert_down_percent: '10',
+  last_alert_price_usd: '',
+  last_alert_at: '',
   last_price_usd: '',
   last_price_change_5m: '',
   last_price_change_1h: '',
@@ -301,11 +307,12 @@ function pairToSettings(pair, contract = '') {
 async function refreshPriceData() {
   const s = await store.getSettings();
   if (!s.contract || s.auto_price === 'off') return { ok: false, reason: 'Auto price disabled or contract is empty.' };
+  const previousPrice = s.last_price_usd;
   const pair = await fetchPairBySettings(s);
   if (!pair) return { ok: false, reason: 'Pair not found yet. Token may not be live or liquidity is not added.' };
   const values = pairToSettings(pair, s.contract);
   await store.setMany(values);
-  return { ok: true, pair, values };
+  return { ok: true, pair, values, previousPrice };
 }
 
 async function autoSetupContract(contract, chain = '') {
@@ -429,8 +436,11 @@ async function showSection(ctx, key) {
 
 function adminKeyboard() {
   return Markup.inlineKeyboard([
+    [Markup.button.callback('🚀 Launch Mode', 'admin_launch_mode')],
     [Markup.button.callback('🚀 Auto Contract Setup', 'admin_auto_contract')],
     [Markup.button.callback('🔄 Refresh Price', 'admin_refresh_price'), Markup.button.callback('🤖 Auto Price ON/OFF', 'admin_toggle_auto_price')],
+    [Markup.button.callback('🔔 Price Alerts ON/OFF', 'admin_toggle_price_alerts')],
+    [Markup.button.callback('📈 Alert Up %', 'admin_set_alert_up'), Markup.button.callback('📉 Alert Down %', 'admin_set_alert_down')],
     [Markup.button.callback('🟢 Status', 'admin_set_status'), Markup.button.callback('📜 Contract', 'admin_set_contract')],
     [Markup.button.callback('⛓ Chain', 'admin_set_chain'), Markup.button.callback('🛒 Buy Link', 'admin_set_buy')],
     [Markup.button.callback('📈 Chart Link', 'admin_set_chart'), Markup.button.callback('🌐 Website', 'admin_set_website')],
@@ -444,7 +454,7 @@ function adminKeyboard() {
 
 async function sendAdmin(ctx, edit = false) {
   if (!isOwner(ctx)) return ctx.reply('Access denied.');
-  const text = '👑 TRINTOPE Admin Panel\n\nManage the bot directly from Telegram.\n\nUse Auto Contract Setup when your token is launched: paste the contract once and the bot will find chain, pair, chart, buy link and live price.';
+  const text = '👑 TRINTOPE Admin Panel\n\nManage the bot directly from Telegram.\n\nUse Auto Contract Setup when your token is launched. Then press Launch Mode to switch status to LIVE, enable auto price and turn on price alerts.';
   if (edit && ctx.callbackQuery?.message) {
     try { return await ctx.editMessageText(text, adminKeyboard()); } catch (_) {}
   }
@@ -464,6 +474,8 @@ const fieldMap = {
   admin_set_roadmap: ['roadmap', 'Send new roadmap text.'],
   admin_set_tokenomics: ['tokenomics', 'Send tokenomics text.'],
   admin_set_faq: ['faq', 'Send FAQ text.'],
+  admin_set_alert_up: ['alert_up_percent', 'Send UP alert threshold percent. Example: 10'],
+  admin_set_alert_down: ['alert_down_percent', 'Send DOWN alert threshold percent. Example: 10'],
   admin_broadcast: ['broadcast', 'Send message to broadcast to all bot users.']
 };
 
@@ -578,6 +590,7 @@ bot.command('refreshprice', async (ctx) => {
   if (!isOwner(ctx)) return ctx.reply('Access denied.');
   const result = await refreshPriceData();
   if (!result.ok) return ctx.reply(`⚠️ ${result.reason}`);
+  await maybeSendPriceAlert(result);
   await ctx.reply(`✅ Price refreshed.\n\n${marketTextFromSettings(await store.getSettings())}`);
 });
 
@@ -644,6 +657,7 @@ bot.action('admin_refresh_price', async ctx => {
   await ctx.answerCbQuery('Refreshing...');
   const result = await refreshPriceData();
   if (!result.ok) return ctx.reply(`⚠️ ${result.reason}`, adminKeyboard());
+  await maybeSendPriceAlert(result);
   await ctx.reply(`✅ Price refreshed.\n\n${marketTextFromSettings(await store.getSettings())}`, adminKeyboard());
 });
 
@@ -654,6 +668,36 @@ bot.action('admin_toggle_auto_price', async ctx => {
   await store.set('auto_price', next);
   await ctx.answerCbQuery(`Auto price: ${next}`);
   await ctx.reply(`🤖 Auto Price is now: ${next.toUpperCase()}`, adminKeyboard());
+});
+
+
+bot.action('admin_toggle_price_alerts', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  const s = await store.getSettings();
+  const next = s.price_alerts === 'on' ? 'off' : 'on';
+  await store.set('price_alerts', next);
+  if (next === 'on' && s.last_price_usd) await store.set('last_alert_price_usd', s.last_price_usd);
+  await ctx.answerCbQuery(`Price alerts: ${next}`);
+  await ctx.reply(`🔔 Price Alerts are now: ${next.toUpperCase()}
+
+Up threshold: ${s.alert_up_percent || 10}%
+Down threshold: ${s.alert_down_percent || 10}%`, adminKeyboard());
+});
+
+bot.action('admin_launch_mode', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  await ctx.answerCbQuery('Launching...');
+  const result = await activateLaunchMode();
+  const s = await store.getSettings();
+  await ctx.reply(`🚀 Launch Mode activated.
+
+Status: ${s.status}
+Auto Price: ${s.auto_price}
+Price Alerts: ${s.price_alerts}
+Contract: ${s.contract ? shortContract(s.contract) : 'not set'}
+Price: ${formatUsd(s.last_price_usd)}
+
+${result.ok ? 'Market data updated.' : 'Market data not found yet: ' + result.reason}`, adminKeyboard());
 });
 
 bot.action('admin_stats', async ctx => {
@@ -680,7 +724,10 @@ function startPriceLoop() {
   setInterval(async () => {
     try {
       const result = await refreshPriceData();
-      if (result.ok) console.log('Auto price refreshed:', result.values.last_price_usd, result.values.token_symbol || '');
+      if (result.ok) {
+        await maybeSendPriceAlert(result);
+        console.log('Auto price refreshed:', result.values.last_price_usd, result.values.token_symbol || '');
+      }
     } catch (err) {
       console.warn('Auto price refresh failed:', err.message);
     }
@@ -693,7 +740,7 @@ function startPriceLoop() {
   botUsername = me.username;
   await bot.launch({ dropPendingUpdates: true });
   startPriceLoop();
-  console.log('TRINTOPE Bot v3.1.0-auto-price is running.');
+  console.log('TRINTOPE Bot v3.2.0-launch-alerts is running.');
   console.log('Bot username:', botUsername);
   console.log('Group silent mode:', GROUP_SILENT_MODE);
   console.log('Owner configured:', OWNER_ID ? 'yes' : 'no');
