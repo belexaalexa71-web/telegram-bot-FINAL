@@ -1,0 +1,18 @@
+{
+  "name": "trintope-telegram-bot",
+  "version": "3.0.0-final-fixed",
+  "description": "Official TRINTOPE Telegram bot with private-only user menu and Telegram admin panel.",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "telegraf": "^4.16.3",
+    "pg": "^8.12.0"
+  }
+}
