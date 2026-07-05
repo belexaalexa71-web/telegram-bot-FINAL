@@ -43,6 +43,9 @@ const DEFAULTS = {
   alert_down_percent: '10',
   last_alert_price_usd: '',
   last_alert_at: '',
+  launch_announced: 'off',
+  admin_log: '',
+  last_security_check: '',
   last_price_usd: '',
   last_price_change_5m: '',
   last_price_change_1h: '',
@@ -437,6 +440,7 @@ async function showSection(ctx, key) {
 function adminKeyboard() {
   return Markup.inlineKeyboard([
     [Markup.button.callback('🚀 Launch Mode', 'admin_launch_mode')],
+    [Markup.button.callback('🛡 Security Check', 'admin_security_check'), Markup.button.callback('👥 Holders', 'admin_holders')],
     [Markup.button.callback('🚀 Auto Contract Setup', 'admin_auto_contract')],
     [Markup.button.callback('🔄 Refresh Price', 'admin_refresh_price'), Markup.button.callback('🤖 Auto Price ON/OFF', 'admin_toggle_auto_price')],
     [Markup.button.callback('🔔 Price Alerts ON/OFF', 'admin_toggle_price_alerts')],
@@ -700,6 +704,20 @@ Price: ${formatUsd(s.last_price_usd)}
 ${result.ok ? 'Market data updated.' : 'Market data not found yet: ' + result.reason}`, adminKeyboard());
 });
 
+
+bot.action('admin_security_check', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  await ctx.answerCbQuery('Checking...');
+  const result = await basicSecurityCheck();
+  await ctx.reply(result.text, adminKeyboard());
+});
+
+bot.action('admin_holders', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  await ctx.answerCbQuery();
+  await ctx.reply(await holdersInfo(), adminKeyboard());
+});
+
 bot.action('admin_stats', async ctx => {
   if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
   const count = await store.userCount();
@@ -718,6 +736,119 @@ bot.action('admin_settings', async ctx => {
 bot.catch((err, ctx) => {
   console.error('Bot error:', err && err.stack ? err.stack : err);
 });
+
+
+async function addAdminLog(action, details = '') {
+  try {
+    const s = await store.getSettings();
+    const line = `${new Date().toISOString()} | ${action}${details ? ' | ' + String(details).slice(0, 500) : ''}`;
+    const prev = String(s.admin_log || '').split('\n').filter(Boolean).slice(-24);
+    prev.push(line);
+    await store.set('admin_log', prev.join('\n'));
+  } catch (_) {}
+}
+
+async function maybeSendPriceAlert(result) {
+  try {
+    const s = await store.getSettings();
+    if (s.price_alerts !== 'on') return;
+    const price = Number(result?.values?.last_price_usd || s.last_price_usd || 0);
+    if (!Number.isFinite(price) || price <= 0) return;
+    const base = Number(s.last_alert_price_usd || result?.previousPrice || 0);
+    if (!Number.isFinite(base) || base <= 0) {
+      await store.set('last_alert_price_usd', String(price));
+      return;
+    }
+    const change = ((price - base) / base) * 100;
+    const up = Number(s.alert_up_percent || 10);
+    const down = Number(s.alert_down_percent || 10);
+    const lastAt = s.last_alert_at ? new Date(s.last_alert_at).getTime() : 0;
+    const cooldownMs = 10 * 60 * 1000;
+    if (Date.now() - lastAt < cooldownMs) return;
+    const hitUp = Number.isFinite(up) && change >= up;
+    const hitDown = Number.isFinite(down) && change <= -Math.abs(down);
+    if (!hitUp && !hitDown) return;
+    const msg = `${hitUp ? '📈 Price Alert' : '📉 Price Alert'}\n\n${s.token_symbol || 'TRINTOPE'} moved ${formatPercent(change)} since last alert.\n\nPrice: ${formatUsd(price)}\n24h: ${formatPercent(s.last_price_change_24h)}\nLiquidity: ${formatUsd(s.last_liquidity_usd, 2)}\nChart: ${s.chart_url || '—'}`;
+    if (OWNER_ID) await bot.telegram.sendMessage(OWNER_ID, msg, { disable_web_page_preview: true }).catch(() => null);
+    if (s.telegram_channel_url && String(s.telegram_channel_url).startsWith('@')) {
+      await bot.telegram.sendMessage(s.telegram_channel_url, msg, { disable_web_page_preview: true }).catch(() => null);
+    }
+    await store.setMany({ last_alert_price_usd: String(price), last_alert_at: new Date().toISOString() });
+  } catch (err) {
+    console.warn('Price alert failed:', err.message);
+  }
+}
+
+async function activateLaunchMode() {
+  await store.setMany({ status: 'LIVE', launch_mode: 'on', auto_price: 'on', price_alerts: 'on' });
+  const result = await refreshPriceData().catch(err => ({ ok: false, reason: err.message }));
+  await addAdminLog('Launch Mode activated', result.ok ? 'market data updated' : result.reason);
+  return result;
+}
+
+function detectContractType(contract, chain = '') {
+  const c = String(contract || '').trim();
+  const normalized = normalizeChain(chain);
+  if (/^0x[a-fA-F0-9]{40}$/.test(c)) return { type: 'evm', chain: normalized || 'evm', valid: true };
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(c)) return { type: 'solana', chain: normalized || 'solana', valid: true };
+  if (c.length > 20) return { type: 'unknown', chain: normalized || 'unknown', valid: true };
+  return { type: 'unknown', chain: normalized || 'unknown', valid: false };
+}
+
+async function basicSecurityCheck() {
+  const s = await store.getSettings();
+  const lines = ['🛡 Basic Contract & Market Check', ''];
+  if (!s.contract) {
+    lines.push('🔴 Contract is not set.');
+    lines.push('', 'Add contract first: Admin Panel → Auto Contract Setup.');
+    return { text: lines.join('\n'), ok: false };
+  }
+  const detected = detectContractType(s.contract, s.chain);
+  lines.push(`Contract format: ${detected.valid ? '🟢 Looks valid' : '🔴 Looks unusual'}`);
+  lines.push(`Detected type: ${detected.type}`);
+  lines.push(`Chain: ${s.chain || detected.chain || '—'}`);
+  lines.push(`Contract: ${shortContract(s.contract)}`);
+  let pair = null;
+  try { pair = await fetchPairBySettings(s); } catch (_) {}
+  if (pair) {
+    const values = pairToSettings(pair, s.contract);
+    await store.setMany(values);
+    const liq = Number(values.last_liquidity_usd || 0);
+    const vol = Number(values.last_volume_24h || 0);
+    lines.push('', 'Market data: 🟢 Found');
+    lines.push(`DEX: ${values.dex_id || '—'}`);
+    lines.push(`Pair: ${shortContract(values.pair_address || '') || '—'}`);
+    lines.push(`Price: ${formatUsd(values.last_price_usd)}`);
+    lines.push(`Liquidity: ${formatUsd(liq, 2)} ${liq < 1000 ? '⚠️ Low/early liquidity' : '🟢'}`);
+    lines.push(`Volume 24h: ${formatUsd(vol, 2)}`);
+    lines.push(`Chart: ${values.chart_url || '—'}`);
+  } else {
+    lines.push('', 'Market data: 🟡 Not found yet');
+    lines.push('This is normal before liquidity/trading is live.');
+  }
+  lines.push('', 'Important: this is not a full smart-contract audit. It checks format and public DEX market data only.');
+  const text = lines.join('\n');
+  await store.set('last_security_check', text);
+  await addAdminLog('Security check', pair ? 'pair found' : 'pair not found');
+  return { text, ok: !!pair };
+}
+
+async function holdersInfo() {
+  const s = await store.getSettings();
+  const lines = ['👥 Holders', ''];
+  if (!s.contract) {
+    lines.push('Contract is not set yet.');
+    return lines.join('\n');
+  }
+  lines.push(`Contract: ${shortContract(s.contract)}`);
+  lines.push(`Chain: ${s.chain || '—'}`);
+  lines.push('');
+  lines.push('Automatic holder count depends on blockchain explorer APIs.');
+  lines.push('Next step: add API keys for the chain you launch on, then this section will show live holders.');
+  lines.push('');
+  lines.push('For now, price/liquidity/volume are already handled through DEXScreener.');
+  return lines.join('\n');
+}
 
 function startPriceLoop() {
   const ms = Math.max(1, PRICE_REFRESH_MINUTES) * 60 * 1000;
@@ -740,7 +871,7 @@ function startPriceLoop() {
   botUsername = me.username;
   await bot.launch({ dropPendingUpdates: true });
   startPriceLoop();
-  console.log('TRINTOPE Bot v3.2.0-launch-alerts is running.');
+  console.log('TRINTOPE Bot v3.3.0-smart-contract is running.');
   console.log('Bot username:', botUsername);
   console.log('Group silent mode:', GROUP_SILENT_MODE);
   console.log('Owner configured:', OWNER_ID ? 'yes' : 'no');
