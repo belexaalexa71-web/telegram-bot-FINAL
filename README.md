@@ -1,65 +1,88 @@
-# TRINTOPE Telegram Bot v3.0 Final Fixed
+# TRINTOPE Bot v3.1 Auto Price
 
-This is the stable TRINTOPE bot version.
+Official TRINTOPE Telegram bot with:
 
-## What is included
+- private user menu
+- group silent mode
+- admin panel in Telegram
+- contract setup from Telegram
+- automatic DEXScreener pair detection
+- automatic chart/buy link detection
+- live price, liquidity, volume, market cap
+- automatic periodic price refresh
 
-- Private user menu
-- Silent group behavior
-- `/myid`
-- `/admin`
-- Telegram admin panel
-- Edit status, contract, chain, website, X, buy link, chart link, news, roadmap, tokenomics, FAQ
-- Broadcast to bot users
-- User statistics
-- Postgres support through Railway `DATABASE_URL`
-- Local fallback store if database is unavailable
-
-## Railway variables
-
-Required:
+## Required Railway variables
 
 ```text
-BOT_TOKEN=your BotFather token
-OWNER_ID=your Telegram numeric ID
+BOT_TOKEN=your_bot_token_from_BotFather
+OWNER_ID=your_numeric_telegram_id
 ```
 
 Optional:
 
 ```text
-ADMIN_IDS=123456789,987654321
+ADMIN_IDS=123,456
+DATABASE_URL=postgres_url_from_railway
 GROUP_SILENT_MODE=true
-DATABASE_URL=Railway Postgres URL
+PRICE_REFRESH_MINUTES=5
 ```
 
-## Admin commands
+## Admin usage
+
+Open the bot in private chat:
+
+```text
+/admin
+```
+
+Recommended launch flow:
+
+1. Press `Auto Contract Setup`.
+2. Send contract address.
+3. If known, send chain and contract together:
+
+```text
+solana CONTRACT_ADDRESS
+bsc 0xCONTRACT_ADDRESS
+base 0xCONTRACT_ADDRESS
+```
+
+The bot will try to find the best DEX pair through DEXScreener and automatically save:
+
+- chain
+- pair address
+- token name/symbol
+- chart link
+- buy link
+- price
+- liquidity
+- volume
+- market cap
+
+## Useful admin commands
 
 ```text
 /myid
 /admin
-/settings
+/autocontract <contract>
+/autocontract solana <contract>
+/refreshprice
 /setcontract <contract>
-/setchain <network>
-/setbuy <url>
-/setchart <url>
-/setwebsite <url>
-/setx <url>
-/setstatus <status>
-/setnews <text>
+/setchain solana
+/settings
+```
+
+## User commands
+
+```text
+/start
+/price
+/chart
+/buy
+/links
+/help
 ```
 
 ## Important
 
-In Telegram group settings, give the bot admin permission:
-
-```text
-Delete messages / Удалять сообщения
-```
-
-This lets the bot remove group commands and keep the main group clean.
-
-## Expected Railway log
-
-```text
-TRINTOPE Bot v3.0.0-final-fixed is running.
-```
+Only one Railway service may run with the same Telegram bot token. If you see `409 Conflict`, stop/delete the old service or revoke the token in BotFather.

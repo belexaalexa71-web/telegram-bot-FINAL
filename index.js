@@ -10,6 +10,7 @@ const OWNER_ID = String(process.env.OWNER_ID || '').trim();
 const ADMIN_IDS = String(process.env.ADMIN_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
 const DATABASE_URL = process.env.DATABASE_URL;
 const GROUP_SILENT_MODE = String(process.env.GROUP_SILENT_MODE || 'true').toLowerCase() !== 'false';
+const PRICE_REFRESH_MINUTES = Number(process.env.PRICE_REFRESH_MINUTES || 5);
 
 if (!BOT_TOKEN) {
   console.error('BOT_TOKEN is required. Add it in Railway Variables.');
@@ -31,6 +32,21 @@ const DEFAULTS = {
   chain: '',
   buy_url: '',
   chart_url: '',
+  pair_address: '',
+  dex_id: '',
+  token_name: '',
+  token_symbol: '',
+  auto_price: 'on',
+  last_price_usd: '',
+  last_price_change_5m: '',
+  last_price_change_1h: '',
+  last_price_change_6h: '',
+  last_price_change_24h: '',
+  last_liquidity_usd: '',
+  last_volume_24h: '',
+  last_market_cap: '',
+  last_fdv: '',
+  last_price_updated_at: '',
   news: 'No announcements yet. Follow our official links for updates.',
   roadmap: '✅ Website\n✅ Telegram Bot\n✅ X\n🔄 Community\n⬜ Token Launch\n⬜ DEX Listing\n⬜ Marketing\n⬜ CEX Listing',
   tokenomics: 'Coming soon. Tokenomics will be published before launch.',
@@ -97,13 +113,17 @@ class Store {
   }
 
   async set(key, value) {
-    value = String(value || '');
+    value = String(value ?? '');
     if (this.pool) {
       await this.pool.query('insert into settings(key,value) values($1,$2) on conflict (key) do update set value=excluded.value', [key, value]);
     } else {
       this.memory.settings[key] = value;
       this.saveFile();
     }
+  }
+
+  async setMany(values) {
+    for (const [key, value] of Object.entries(values)) await this.set(key, value);
   }
 
   async addUser(user) {
@@ -157,6 +177,157 @@ function openBotUrl() {
   return botUsername ? `https://t.me/${botUsername}` : 'https://t.me/';
 }
 
+function normalizeChain(chain) {
+  const c = String(chain || '').trim().toLowerCase();
+  if (!c) return '';
+  const map = {
+    eth: 'ethereum', ethereum: 'ethereum', erc20: 'ethereum',
+    bsc: 'bsc', bnb: 'bsc', 'bnb chain': 'bsc', binance: 'bsc',
+    sol: 'solana', solana: 'solana',
+    base: 'base',
+    polygon: 'polygon', matic: 'polygon',
+    arbitrum: 'arbitrum', arb: 'arbitrum',
+    optimism: 'optimism', op: 'optimism',
+    avalanche: 'avalanche', avax: 'avalanche',
+    ton: 'ton'
+  };
+  return map[c] || c.replace(/\s+/g, '');
+}
+
+function formatUsd(value, max = 8) {
+  if (value === undefined || value === null || value === '') return '—';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  if (n === 0) return '$0';
+  if (Math.abs(n) >= 1) return `$${n.toLocaleString('en-US', { maximumFractionDigits: 6 })}`;
+  return `$${n.toLocaleString('en-US', { maximumFractionDigits: max })}`;
+}
+
+function formatNumber(value) {
+  if (value === undefined || value === null || value === '') return '—';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  return n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
+
+function formatPercent(value) {
+  if (value === undefined || value === null || value === '') return '—';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
+}
+
+function bestPair(pairs) {
+  if (!Array.isArray(pairs) || !pairs.length) return null;
+  return pairs
+    .filter(p => p && p.url && p.chainId)
+    .sort((a, b) => Number(b?.liquidity?.usd || 0) - Number(a?.liquidity?.usd || 0))[0] || null;
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, { headers: { 'accept': 'application/json' } });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
+  return res.json();
+}
+
+async function findTokenPair(contract, chain = '') {
+  contract = String(contract || '').trim();
+  if (!contract) return null;
+  const normalizedChain = normalizeChain(chain);
+
+  if (normalizedChain) {
+    try {
+      const data = await fetchJson(`https://api.dexscreener.com/token-pairs/v1/${encodeURIComponent(normalizedChain)}/${encodeURIComponent(contract)}`);
+      const p = bestPair(Array.isArray(data) ? data : data.pairs);
+      if (p) return p;
+    } catch (err) {
+      console.warn('DexScreener token-pairs lookup failed:', err.message);
+    }
+  }
+
+  try {
+    const data = await fetchJson(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(contract)}`);
+    const pairs = Array.isArray(data?.pairs) ? data.pairs.filter(p => {
+      const base = String(p?.baseToken?.address || '').toLowerCase();
+      const quote = String(p?.quoteToken?.address || '').toLowerCase();
+      const target = contract.toLowerCase();
+      return base === target || quote === target || String(p?.pairAddress || '').toLowerCase() === target;
+    }) : [];
+    return bestPair(pairs.length ? pairs : data?.pairs);
+  } catch (err) {
+    console.warn('DexScreener search lookup failed:', err.message);
+  }
+  return null;
+}
+
+async function fetchPairBySettings(settings) {
+  if (settings.pair_address && settings.chain) {
+    try {
+      const data = await fetchJson(`https://api.dexscreener.com/latest/dex/pairs/${encodeURIComponent(settings.chain)}/${encodeURIComponent(settings.pair_address)}`);
+      const p = bestPair(data?.pairs);
+      if (p) return p;
+    } catch (err) {
+      console.warn('DexScreener pair lookup failed:', err.message);
+    }
+  }
+  if (settings.contract) return findTokenPair(settings.contract, settings.chain);
+  return null;
+}
+
+function pairToSettings(pair, contract = '') {
+  const base = pair?.baseToken || {};
+  return {
+    contract: contract || base.address || '',
+    chain: pair?.chainId || '',
+    pair_address: pair?.pairAddress || '',
+    dex_id: pair?.dexId || '',
+    token_name: base.name || '',
+    token_symbol: base.symbol || '',
+    chart_url: pair?.url || '',
+    buy_url: pair?.url || '',
+    last_price_usd: pair?.priceUsd || '',
+    last_price_change_5m: pair?.priceChange?.m5 ?? '',
+    last_price_change_1h: pair?.priceChange?.h1 ?? '',
+    last_price_change_6h: pair?.priceChange?.h6 ?? '',
+    last_price_change_24h: pair?.priceChange?.h24 ?? '',
+    last_liquidity_usd: pair?.liquidity?.usd ?? '',
+    last_volume_24h: pair?.volume?.h24 ?? '',
+    last_market_cap: pair?.marketCap ?? '',
+    last_fdv: pair?.fdv ?? '',
+    last_price_updated_at: new Date().toISOString()
+  };
+}
+
+async function refreshPriceData() {
+  const s = await store.getSettings();
+  if (!s.contract || s.auto_price === 'off') return { ok: false, reason: 'Auto price disabled or contract is empty.' };
+  const pair = await fetchPairBySettings(s);
+  if (!pair) return { ok: false, reason: 'Pair not found yet. Token may not be live or liquidity is not added.' };
+  const values = pairToSettings(pair, s.contract);
+  await store.setMany(values);
+  return { ok: true, pair, values };
+}
+
+async function autoSetupContract(contract, chain = '') {
+  contract = String(contract || '').trim();
+  if (!contract) return { ok: false, reason: 'Contract is empty.' };
+  const pair = await findTokenPair(contract, chain);
+  if (!pair) {
+    await store.setMany({ contract, chain: normalizeChain(chain), auto_price: 'on' });
+    return { ok: false, reason: 'Contract saved, but pair was not found yet. Add liquidity/trading, then press Refresh Price.' };
+  }
+  const values = pairToSettings(pair, contract);
+  values.auto_price = 'on';
+  await store.setMany(values);
+  if (String(DEFAULTS.status).toLowerCase() === String((await store.get('status')) || '').toLowerCase()) await store.set('status', 'LIVE');
+  return { ok: true, pair, values };
+}
+
+function marketTextFromSettings(s) {
+  const title = s.token_symbol ? `${s.token_name || 'Token'} (${s.token_symbol})` : 'Token';
+  return `💰 Price\n\n${title}\nChain: ${s.chain || '—'}\nDEX: ${s.dex_id || '—'}\n\nPrice: ${formatUsd(s.last_price_usd)}\n24h: ${formatPercent(s.last_price_change_24h)}\nLiquidity: ${formatUsd(s.last_liquidity_usd, 2)}\nVolume 24h: ${formatUsd(s.last_volume_24h, 2)}\nMarket Cap: ${formatUsd(s.last_market_cap || s.last_fdv, 2)}\n\nUpdated: ${s.last_price_updated_at ? new Date(s.last_price_updated_at).toLocaleString('en-GB') : '—'}\n\nContract: ${shortContract(s.contract)}`;
+}
+
 async function safeDelete(ctx, chatId, messageId) {
   try { await ctx.telegram.deleteMessage(chatId, messageId); } catch (_) {}
 }
@@ -182,7 +353,9 @@ async function mainKeyboard(ctx) {
 
 async function homeText() {
   const s = await store.getSettings();
-  return `🚀 Welcome to ${esc(s.project_name)}\n\nOfficial Project Bot\n\n🟢 Status: ${esc(s.status)}\n\nChoose an option below 👇`;
+  const symbol = s.token_symbol ? `\n🪙 Token: ${esc(s.token_symbol)}` : '';
+  const price = s.last_price_usd ? `\n💰 Price: ${formatUsd(s.last_price_usd)}` : '';
+  return `🚀 Welcome to ${esc(s.project_name)}\n\nOfficial Project Bot\n\n🟢 Status: ${esc(s.status)}${symbol}${price}\n\nChoose an option below 👇`;
 }
 
 async function sendHome(ctx, edit = false) {
@@ -197,11 +370,15 @@ async function sendHome(ctx, edit = false) {
 async function sectionText(key) {
   const s = await store.getSettings();
   if (key === 'price') {
+    if (s.contract && s.auto_price !== 'off') {
+      await refreshPriceData().catch(() => null);
+      return marketTextFromSettings(await store.getSettings());
+    }
     if (!s.contract) return '💰 Price\n\nToken is not live yet.\n\nPrice tracking will become available after launch.';
-    return `💰 Price\n\nContract added: ${shortContract(s.contract)}\n\nAutomatic price tracking will be enabled after liquidity/trading is live.`;
+    return marketTextFromSettings(s);
   }
   if (key === 'chart') {
-    if (s.chart_url) return `📈 Chart\n\nOpen chart: ${s.chart_url}`;
+    if (s.chart_url) return `📈 Chart\n\nOpen chart:\n${s.chart_url}`;
     if (s.contract) return `📈 Chart\n\nChart will be available after launch.\n\nContract: ${s.contract}`;
     return '📈 Chart\n\nChart will be available after launch.';
   }
@@ -214,7 +391,7 @@ async function sectionText(key) {
   if (key === 'roadmap') return `🗺 Roadmap\n\n${s.roadmap}`;
   if (key === 'faq') return `❓ FAQ\n\n${s.faq}`;
   if (key === 'support') return `📞 Support\n\n${s.support}`;
-  if (key === 'contract') return s.contract ? `📜 Contract\n\nChain: ${s.chain || 'Not set'}\nContract:\n${s.contract}` : '📜 Contract\n\nContract is not published yet.';
+  if (key === 'contract') return s.contract ? `📜 Contract\n\nToken: ${s.token_name || '—'} ${s.token_symbol ? '(' + s.token_symbol + ')' : ''}\nChain: ${s.chain || 'Not set'}\nPair: ${s.pair_address || 'Not found yet'}\nContract:\n${s.contract}` : '📜 Contract\n\nContract is not published yet.';
   if (key === 'community') {
     const lines = ['👥 Community\n'];
     lines.push(`🌐 Website: ${s.website_url || 'Not set'}`);
@@ -229,6 +406,8 @@ async function sectionText(key) {
     if (s.x_url) lines.push(`🐦 X: ${s.x_url}`);
     if (s.telegram_group_url) lines.push(`💬 Telegram Group: ${s.telegram_group_url}`);
     if (s.telegram_channel_url) lines.push(`📢 Telegram Channel: ${s.telegram_channel_url}`);
+    if (s.chart_url) lines.push(`📈 Chart: ${s.chart_url}`);
+    if (s.buy_url) lines.push(`🛒 Buy: ${s.buy_url}`);
     if (s.contract) lines.push(`📜 Contract: ${s.contract}`);
     return lines.join('\n');
   }
@@ -242,14 +421,16 @@ function backKeyboard() {
 async function showSection(ctx, key) {
   const text = await sectionText(key);
   try {
-    await ctx.editMessageText(text, { ...backKeyboard() });
+    await ctx.editMessageText(text, { ...backKeyboard(), disable_web_page_preview: true });
   } catch (_) {
-    await ctx.reply(text, backKeyboard());
+    await ctx.reply(text, { ...backKeyboard(), disable_web_page_preview: true });
   }
 }
 
 function adminKeyboard() {
   return Markup.inlineKeyboard([
+    [Markup.button.callback('🚀 Auto Contract Setup', 'admin_auto_contract')],
+    [Markup.button.callback('🔄 Refresh Price', 'admin_refresh_price'), Markup.button.callback('🤖 Auto Price ON/OFF', 'admin_toggle_auto_price')],
     [Markup.button.callback('🟢 Status', 'admin_set_status'), Markup.button.callback('📜 Contract', 'admin_set_contract')],
     [Markup.button.callback('⛓ Chain', 'admin_set_chain'), Markup.button.callback('🛒 Buy Link', 'admin_set_buy')],
     [Markup.button.callback('📈 Chart Link', 'admin_set_chart'), Markup.button.callback('🌐 Website', 'admin_set_website')],
@@ -263,7 +444,7 @@ function adminKeyboard() {
 
 async function sendAdmin(ctx, edit = false) {
   if (!isOwner(ctx)) return ctx.reply('Access denied.');
-  const text = '👑 TRINTOPE Admin Panel\n\nManage the bot directly from Telegram.\n\nChoose what you want to edit:';
+  const text = '👑 TRINTOPE Admin Panel\n\nManage the bot directly from Telegram.\n\nUse Auto Contract Setup when your token is launched: paste the contract once and the bot will find chain, pair, chart, buy link and live price.';
   if (edit && ctx.callbackQuery?.message) {
     try { return await ctx.editMessageText(text, adminKeyboard()); } catch (_) {}
   }
@@ -271,8 +452,9 @@ async function sendAdmin(ctx, edit = false) {
 }
 
 const fieldMap = {
+  admin_auto_contract: ['auto_contract', 'Send token contract address. Optional: send chain and contract together. Examples:\nsolana EPjF...\nbsc 0x123...'],
   admin_set_status: ['status', 'Send new project status. Example: LIVE'],
-  admin_set_contract: ['contract', 'Send token contract address.'],
+  admin_set_contract: ['contract', 'Send token contract address. Bot will try to auto-detect market data.'],
   admin_set_chain: ['chain', 'Send blockchain/network. Example: Solana / BSC / Base / ETH'],
   admin_set_buy: ['buy_url', 'Send official buy link.'],
   admin_set_chart: ['chart_url', 'Send chart link.'],
@@ -291,6 +473,14 @@ async function askAdminField(ctx, action) {
   sessions.set(String(ctx.from.id), { field });
   await ctx.answerCbQuery();
   await ctx.reply(`✍️ ${prompt}\n\nSend /cancel to cancel.`);
+}
+
+function splitChainAndContract(text) {
+  const parts = String(text || '').trim().split(/\s+/);
+  if (parts.length >= 2 && !parts[0].startsWith('0x') && parts[0].length < 20) {
+    return { chain: parts[0], contract: parts.slice(1).join('').trim() };
+  }
+  return { chain: '', contract: String(text || '').trim() };
 }
 
 async function handleAdminInput(ctx, text) {
@@ -312,6 +502,18 @@ async function handleAdminInput(ctx, text) {
     await ctx.reply(`Broadcast finished.\nSent: ${ok}\nFailed: ${fail}`);
     return true;
   }
+  if (session.field === 'auto_contract' || session.field === 'contract') {
+    sessions.delete(id);
+    const { chain, contract } = splitChainAndContract(text);
+    const result = await autoSetupContract(contract, chain || await store.get('chain'));
+    if (result.ok) {
+      const s = await store.getSettings();
+      await ctx.reply(`✅ Contract setup complete.\n\nToken: ${s.token_name || '—'} ${s.token_symbol ? '(' + s.token_symbol + ')' : ''}\nChain: ${s.chain}\nDEX: ${s.dex_id || '—'}\nPrice: ${formatUsd(s.last_price_usd)}\nChart/Buy link saved.`, adminKeyboard());
+    } else {
+      await ctx.reply(`⚠️ ${result.reason}\n\nContract saved. Try Refresh Price after liquidity/trading is live.`, adminKeyboard());
+    }
+    return true;
+  }
   await store.set(session.field, text);
   sessions.delete(id);
   await ctx.reply(`✅ Saved: ${session.field}\n\n${text}`, adminKeyboard());
@@ -321,6 +523,10 @@ async function handleAdminInput(ctx, text) {
 async function quickSet(ctx, field, value) {
   if (!isOwner(ctx)) return ctx.reply('Access denied.');
   if (!value) return ctx.reply(`Usage: /set${field} value`);
+  if (field === 'contract') {
+    const result = await autoSetupContract(value, await store.get('chain'));
+    return ctx.reply(result.ok ? '✅ Contract saved and market data detected.' : `⚠️ ${result.reason}`);
+  }
   await store.set(field, value);
   return ctx.reply(`✅ Saved ${field}:\n${value}`);
 }
@@ -366,6 +572,22 @@ bot.command('settings', async (ctx) => {
   if (!isOwner(ctx)) return ctx.reply('Access denied.');
   const s = await store.getSettings();
   await ctx.reply(Object.entries(s).map(([k,v]) => `${k}: ${v || '-'}`).join('\n').slice(0, 3900));
+});
+
+bot.command('refreshprice', async (ctx) => {
+  if (!isOwner(ctx)) return ctx.reply('Access denied.');
+  const result = await refreshPriceData();
+  if (!result.ok) return ctx.reply(`⚠️ ${result.reason}`);
+  await ctx.reply(`✅ Price refreshed.\n\n${marketTextFromSettings(await store.getSettings())}`);
+});
+
+bot.command('autocontract', async (ctx) => {
+  if (!isOwner(ctx)) return ctx.reply('Access denied.');
+  const raw = ctx.message.text.replace('/autocontract', '').trim();
+  if (!raw) return ctx.reply('Usage: /autocontract <contract>\nOptional: /autocontract solana <contract>');
+  const { chain, contract } = splitChainAndContract(raw);
+  const result = await autoSetupContract(contract, chain || await store.get('chain'));
+  await ctx.reply(result.ok ? `✅ Auto setup complete.\n\n${marketTextFromSettings(await store.getSettings())}` : `⚠️ ${result.reason}`);
 });
 
 bot.command('setcontract', async ctx => quickSet(ctx, 'contract', ctx.message.text.replace('/setcontract', '').trim()));
@@ -417,11 +639,29 @@ for (const action of Object.keys(fieldMap)) {
   bot.action(action, ctx => askAdminField(ctx, action));
 }
 
+bot.action('admin_refresh_price', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  await ctx.answerCbQuery('Refreshing...');
+  const result = await refreshPriceData();
+  if (!result.ok) return ctx.reply(`⚠️ ${result.reason}`, adminKeyboard());
+  await ctx.reply(`✅ Price refreshed.\n\n${marketTextFromSettings(await store.getSettings())}`, adminKeyboard());
+});
+
+bot.action('admin_toggle_auto_price', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  const s = await store.getSettings();
+  const next = s.auto_price === 'off' ? 'on' : 'off';
+  await store.set('auto_price', next);
+  await ctx.answerCbQuery(`Auto price: ${next}`);
+  await ctx.reply(`🤖 Auto Price is now: ${next.toUpperCase()}`, adminKeyboard());
+});
+
 bot.action('admin_stats', async ctx => {
   if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
   const count = await store.userCount();
+  const s = await store.getSettings();
   await ctx.answerCbQuery();
-  await ctx.reply(`📊 Bot Stats\n\nUsers who opened bot: ${count}\nOwner ID configured: ${OWNER_ID ? 'yes' : 'no'}\nDatabase: ${store.pool ? 'Postgres' : 'local fallback'}`);
+  await ctx.reply(`📊 Bot Stats\n\nUsers who opened bot: ${count}\nOwner ID configured: ${OWNER_ID ? 'yes' : 'no'}\nDatabase: ${store.pool ? 'Postgres' : 'local fallback'}\nAuto price: ${s.auto_price}\nLast price: ${formatUsd(s.last_price_usd)}\nLast update: ${s.last_price_updated_at || '—'}`);
 });
 
 bot.action('admin_settings', async ctx => {
@@ -435,15 +675,29 @@ bot.catch((err, ctx) => {
   console.error('Bot error:', err && err.stack ? err.stack : err);
 });
 
+function startPriceLoop() {
+  const ms = Math.max(1, PRICE_REFRESH_MINUTES) * 60 * 1000;
+  setInterval(async () => {
+    try {
+      const result = await refreshPriceData();
+      if (result.ok) console.log('Auto price refreshed:', result.values.last_price_usd, result.values.token_symbol || '');
+    } catch (err) {
+      console.warn('Auto price refresh failed:', err.message);
+    }
+  }, ms).unref?.();
+}
+
 (async () => {
   await store.init();
   const me = await bot.telegram.getMe();
   botUsername = me.username;
   await bot.launch({ dropPendingUpdates: true });
-  console.log('TRINTOPE Bot v3.0.0-final-fixed is running.');
+  startPriceLoop();
+  console.log('TRINTOPE Bot v3.1.0-auto-price is running.');
   console.log('Bot username:', botUsername);
   console.log('Group silent mode:', GROUP_SILENT_MODE);
   console.log('Owner configured:', OWNER_ID ? 'yes' : 'no');
+  console.log('Price refresh minutes:', PRICE_REFRESH_MINUTES);
 })();
 
 process.once('SIGINT', () => bot.stop('SIGINT'));

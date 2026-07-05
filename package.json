@@ -1,7 +1,7 @@
 {
   "name": "trintope-telegram-bot",
-  "version": "3.0.0-final-fixed",
-  "description": "Official TRINTOPE Telegram bot with private-only user menu and Telegram admin panel.",
+  "version": "3.1.0-auto-price",
+  "description": "Official TRINTOPE Telegram bot with admin panel, auto contract setup and live DEX price tracking.",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
