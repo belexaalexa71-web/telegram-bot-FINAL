@@ -1,7 +1,7 @@
 {
   "name": "trintope-telegram-bot",
-  "version": "3.3.0-smart-contract",
-  "description": "Official TRINTOPE Telegram bot with admin panel, auto price tracking, Launch Mode, price alerts, basic security check and smart contract assistant.",
+  "version": "3.4.0-real-apis",
+  "description": "Official TRINTOPE Telegram bot with admin panel, DEXScreener market data, blockchain RPC checks, Launch Mode and price alerts.",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {

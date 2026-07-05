@@ -12,6 +12,28 @@ const DATABASE_URL = process.env.DATABASE_URL;
 const GROUP_SILENT_MODE = String(process.env.GROUP_SILENT_MODE || 'true').toLowerCase() !== 'false';
 const PRICE_REFRESH_MINUTES = Number(process.env.PRICE_REFRESH_MINUTES || 5);
 
+const RPC_ENDPOINTS = {
+  ethereum: process.env.ETHEREUM_RPC_URL || 'https://cloudflare-eth.com',
+  bsc: process.env.BSC_RPC_URL || 'https://bsc-dataseed.binance.org',
+  base: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
+  polygon: process.env.POLYGON_RPC_URL || 'https://polygon-rpc.com',
+  arbitrum: process.env.ARBITRUM_RPC_URL || 'https://arb1.arbitrum.io/rpc',
+  optimism: process.env.OPTIMISM_RPC_URL || 'https://mainnet.optimism.io',
+  avalanche: process.env.AVALANCHE_RPC_URL || 'https://api.avax.network/ext/bc/C/rpc',
+  solana: process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com'
+};
+
+const EXPLORERS = {
+  ethereum: 'https://etherscan.io/token/',
+  bsc: 'https://bscscan.com/token/',
+  base: 'https://basescan.org/token/',
+  polygon: 'https://polygonscan.com/token/',
+  arbitrum: 'https://arbiscan.io/token/',
+  optimism: 'https://optimistic.etherscan.io/token/',
+  avalanche: 'https://snowtrace.io/token/',
+  solana: 'https://solscan.io/token/'
+};
+
 if (!BOT_TOKEN) {
   console.error('BOT_TOKEN is required. Add it in Railway Variables.');
   process.exit(1);
@@ -46,6 +68,14 @@ const DEFAULTS = {
   launch_announced: 'off',
   admin_log: '',
   last_security_check: '',
+  last_blockchain_check: '',
+  last_blockchain_check_at: '',
+  explorer_url: '',
+  token_supply: '',
+  token_decimals: '',
+  holders_count: '',
+  top_holders: '',
+  chain_verified: '',
   last_price_usd: '',
   last_price_change_5m: '',
   last_price_change_1h: '',
@@ -186,6 +216,152 @@ function openBotUrl() {
   return botUsername ? `https://t.me/${botUsername}` : 'https://t.me/';
 }
 
+function chainFromDex(chainId) {
+  return normalizeChain(chainId);
+}
+
+function getRpcUrl(chain) {
+  const c = normalizeChain(chain);
+  return RPC_ENDPOINTS[c] || '';
+}
+
+function explorerUrl(chain, contract) {
+  const c = normalizeChain(chain);
+  return contract && EXPLORERS[c] ? `${EXPLORERS[c]}${contract}` : '';
+}
+
+function functionSelector(name) {
+  const selectors = {
+    name: '0x06fdde03',
+    symbol: '0x95d89b41',
+    decimals: '0x313ce567',
+    totalSupply: '0x18160ddd'
+  };
+  return selectors[name];
+}
+
+function strip0x(x) { return String(x || '').startsWith('0x') ? String(x).slice(2) : String(x || ''); }
+
+function hexToNumber(hex) {
+  const h = strip0x(hex);
+  if (!h) return null;
+  try { return Number(BigInt('0x' + h)); } catch (_) { return null; }
+}
+
+function decodeAbiString(hex) {
+  const h = strip0x(hex);
+  if (!h || /^0+$/.test(h)) return '';
+  try {
+    // Dynamic string: offset + length + bytes
+    if (h.length >= 128) {
+      const len = Number(BigInt('0x' + h.slice(64, 128)));
+      const data = h.slice(128, 128 + len * 2);
+      return Buffer.from(data, 'hex').toString('utf8').replace(/ /g, '').trim();
+    }
+    // bytes32 fallback
+    return Buffer.from(h.slice(0, 64), 'hex').toString('utf8').replace(/ /g, '').trim();
+  } catch (_) { return ''; }
+}
+
+async function jsonRpc(url, method, params = []) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params })
+  });
+  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message || 'RPC error');
+  return data.result;
+}
+
+async function evmCall(chain, contract, selector) {
+  const rpc = getRpcUrl(chain);
+  if (!rpc) throw new Error(`No RPC endpoint for ${chain}`);
+  return jsonRpc(rpc, 'eth_call', [{ to: contract, data: selector }, 'latest']);
+}
+
+async function scanEvmToken(contract, chain) {
+  const rpc = getRpcUrl(chain);
+  if (!rpc) throw new Error(`No RPC endpoint for ${chain}`);
+  const code = await jsonRpc(rpc, 'eth_getCode', [contract, 'latest']);
+  const exists = code && code !== '0x';
+  let name = '', symbol = '', decimals = '', supplyRaw = '', supply = '';
+  if (exists) {
+    name = decodeAbiString(await evmCall(chain, contract, functionSelector('name')).catch(() => ''));
+    symbol = decodeAbiString(await evmCall(chain, contract, functionSelector('symbol')).catch(() => ''));
+    const decN = hexToNumber(await evmCall(chain, contract, functionSelector('decimals')).catch(() => ''));
+    decimals = Number.isFinite(decN) ? String(decN) : '';
+    const totalRawHex = await evmCall(chain, contract, functionSelector('totalSupply')).catch(() => '');
+    const totalRaw = totalRawHex ? BigInt('0x' + strip0x(totalRawHex)) : null;
+    supplyRaw = totalRaw !== null ? totalRaw.toString() : '';
+    if (totalRaw !== null && decimals !== '') {
+      const d = BigInt(decimals || '0');
+      const denom = 10n ** d;
+      const whole = totalRaw / denom;
+      const frac = totalRaw % denom;
+      supply = Number(whole).toLocaleString('en-US');
+      if (whole < 1_000_000_000_000n && d > 0n) {
+        const fracStr = frac.toString().padStart(Number(d), '0').slice(0, 4).replace(/0+$/, '');
+        if (fracStr) supply += '.' + fracStr;
+      }
+    }
+  }
+  return { exists, name, symbol, decimals, supply, supplyRaw, holdersCount: '', topHolders: '', explorer: explorerUrl(chain, contract) };
+}
+
+async function scanSolanaToken(contract) {
+  const rpc = getRpcUrl('solana');
+  const info = await jsonRpc(rpc, 'getAccountInfo', [contract, { encoding: 'jsonParsed' }]);
+  const exists = !!info?.value;
+  let supply = '', decimals = '', holdersCount = '', topHolders = '';
+  if (exists) {
+    const sup = await jsonRpc(rpc, 'getTokenSupply', [contract]).catch(() => null);
+    supply = sup?.value?.uiAmountString || '';
+    decimals = sup?.value?.decimals !== undefined ? String(sup.value.decimals) : '';
+    const largest = await jsonRpc(rpc, 'getTokenLargestAccounts', [contract]).catch(() => null);
+    const top = Array.isArray(largest?.value) ? largest.value.slice(0, 10).map((a, i) => `${i+1}. ${shortContract(a.address)} — ${a.uiAmountString || a.amount}`).join('\n') : '';
+    topHolders = top;
+    if (Array.isArray(largest?.value)) holdersCount = 'Top holders available';
+  }
+  return { exists, name: '', symbol: '', decimals, supply, supplyRaw: '', holdersCount, topHolders, explorer: explorerUrl('solana', contract) };
+}
+
+async function scanBlockchainToken(contract, chain = '') {
+  const detected = detectContractType(contract, chain);
+  const normalized = normalizeChain(chain) || detected.chain;
+  let result;
+  if (detected.type === 'evm') result = await scanEvmToken(contract, normalized === 'evm' ? 'ethereum' : normalized);
+  else if (detected.type === 'solana') result = await scanSolanaToken(contract);
+  else throw new Error('Unsupported or invalid contract format');
+  const values = {
+    chain_verified: result.exists ? 'yes' : 'no',
+    token_name: result.name || (await store.get('token_name')),
+    token_symbol: result.symbol || (await store.get('token_symbol')),
+    token_decimals: result.decimals || '',
+    token_supply: result.supply || '',
+    holders_count: result.holdersCount || '',
+    top_holders: result.topHolders || '',
+    explorer_url: result.explorer || explorerUrl(normalized, contract),
+    last_blockchain_check_at: new Date().toISOString()
+  };
+  const text = [
+    '🔌 Blockchain API Check',
+    '',
+    `Contract exists: ${result.exists ? '🟢 Yes' : '🔴 No'}`,
+    `Chain: ${normalized || '—'}`,
+    `Name: ${values.token_name || '—'}`,
+    `Symbol: ${values.token_symbol || '—'}`,
+    `Decimals: ${values.token_decimals || '—'}`,
+    `Supply: ${values.token_supply || '—'}`,
+    `Explorer: ${values.explorer_url || '—'}`,
+    values.top_holders ? `\nTop accounts:\n${values.top_holders}` : ''
+  ].filter(Boolean).join('\n');
+  values.last_blockchain_check = text;
+  await store.setMany(values);
+  return { ok: result.exists, text, values };
+}
+
 function normalizeChain(chain) {
   const c = String(chain || '').trim().toLowerCase();
   if (!c) return '';
@@ -303,6 +479,7 @@ function pairToSettings(pair, contract = '') {
     last_volume_24h: pair?.volume?.h24 ?? '',
     last_market_cap: pair?.marketCap ?? '',
     last_fdv: pair?.fdv ?? '',
+    explorer_url: explorerUrl(pair?.chainId || '', contract || base.address || ''),
     last_price_updated_at: new Date().toISOString()
   };
 }
@@ -315,6 +492,10 @@ async function refreshPriceData() {
   if (!pair) return { ok: false, reason: 'Pair not found yet. Token may not be live or liquidity is not added.' };
   const values = pairToSettings(pair, s.contract);
   await store.setMany(values);
+  const lastBc = s.last_blockchain_check_at ? new Date(s.last_blockchain_check_at).getTime() : 0;
+  if (Date.now() - lastBc > 30 * 60 * 1000) {
+    await scanBlockchainToken(s.contract, values.chain || s.chain).catch(err => console.warn('Scheduled blockchain scan failed:', err.message));
+  }
   return { ok: true, pair, values, previousPrice };
 }
 
@@ -328,14 +509,18 @@ async function autoSetupContract(contract, chain = '') {
   }
   const values = pairToSettings(pair, contract);
   values.auto_price = 'on';
+  values.explorer_url = explorerUrl(values.chain, contract);
   await store.setMany(values);
+  await scanBlockchainToken(contract, values.chain).catch(err => console.warn('Blockchain scan after auto setup failed:', err.message));
   if (String(DEFAULTS.status).toLowerCase() === String((await store.get('status')) || '').toLowerCase()) await store.set('status', 'LIVE');
   return { ok: true, pair, values };
 }
 
 function marketTextFromSettings(s) {
   const title = s.token_symbol ? `${s.token_name || 'Token'} (${s.token_symbol})` : 'Token';
-  return `💰 Price\n\n${title}\nChain: ${s.chain || '—'}\nDEX: ${s.dex_id || '—'}\n\nPrice: ${formatUsd(s.last_price_usd)}\n24h: ${formatPercent(s.last_price_change_24h)}\nLiquidity: ${formatUsd(s.last_liquidity_usd, 2)}\nVolume 24h: ${formatUsd(s.last_volume_24h, 2)}\nMarket Cap: ${formatUsd(s.last_market_cap || s.last_fdv, 2)}\n\nUpdated: ${s.last_price_updated_at ? new Date(s.last_price_updated_at).toLocaleString('en-GB') : '—'}\n\nContract: ${shortContract(s.contract)}`;
+  return `💰 Price\n\n${title}\nChain: ${s.chain || '—'}\nDEX: ${s.dex_id || '—'}\n\nPrice: ${formatUsd(s.last_price_usd)}\n24h: ${formatPercent(s.last_price_change_24h)}\nLiquidity: ${formatUsd(s.last_liquidity_usd, 2)}\nVolume 24h: ${formatUsd(s.last_volume_24h, 2)}\nMarket Cap: ${formatUsd(s.last_market_cap || s.last_fdv, 2)}
+Supply: ${s.token_supply || '—'}\n\nUpdated: ${s.last_price_updated_at ? new Date(s.last_price_updated_at).toLocaleString('en-GB') : '—'}\n\nContract: ${shortContract(s.contract)}
+Explorer: ${s.explorer_url || '—'}`;
 }
 
 async function safeDelete(ctx, chatId, messageId) {
@@ -401,7 +586,7 @@ async function sectionText(key) {
   if (key === 'roadmap') return `🗺 Roadmap\n\n${s.roadmap}`;
   if (key === 'faq') return `❓ FAQ\n\n${s.faq}`;
   if (key === 'support') return `📞 Support\n\n${s.support}`;
-  if (key === 'contract') return s.contract ? `📜 Contract\n\nToken: ${s.token_name || '—'} ${s.token_symbol ? '(' + s.token_symbol + ')' : ''}\nChain: ${s.chain || 'Not set'}\nPair: ${s.pair_address || 'Not found yet'}\nContract:\n${s.contract}` : '📜 Contract\n\nContract is not published yet.';
+  if (key === 'contract') return s.contract ? `📜 Contract\n\nToken: ${s.token_name || '—'} ${s.token_symbol ? '(' + s.token_symbol + ')' : ''}\nChain: ${s.chain || 'Not set'}\nPair: ${s.pair_address || 'Not found yet'}\nContract:\n${s.contract}\nExplorer: ${s.explorer_url || '—'}` : '📜 Contract\n\nContract is not published yet.';
   if (key === 'community') {
     const lines = ['👥 Community\n'];
     lines.push(`🌐 Website: ${s.website_url || 'Not set'}`);
@@ -419,6 +604,7 @@ async function sectionText(key) {
     if (s.chart_url) lines.push(`📈 Chart: ${s.chart_url}`);
     if (s.buy_url) lines.push(`🛒 Buy: ${s.buy_url}`);
     if (s.contract) lines.push(`📜 Contract: ${s.contract}`);
+    if (s.explorer_url) lines.push(`🔎 Explorer: ${s.explorer_url}`);
     return lines.join('\n');
   }
   return 'Unknown section.';
@@ -441,6 +627,7 @@ function adminKeyboard() {
   return Markup.inlineKeyboard([
     [Markup.button.callback('🚀 Launch Mode', 'admin_launch_mode')],
     [Markup.button.callback('🛡 Security Check', 'admin_security_check'), Markup.button.callback('👥 Holders', 'admin_holders')],
+    [Markup.button.callback('🔌 Blockchain API Check', 'admin_blockchain_check')],
     [Markup.button.callback('🚀 Auto Contract Setup', 'admin_auto_contract')],
     [Markup.button.callback('🔄 Refresh Price', 'admin_refresh_price'), Markup.button.callback('🤖 Auto Price ON/OFF', 'admin_toggle_auto_price')],
     [Markup.button.callback('🔔 Price Alerts ON/OFF', 'admin_toggle_price_alerts')],
@@ -598,6 +785,14 @@ bot.command('refreshprice', async (ctx) => {
   await ctx.reply(`✅ Price refreshed.\n\n${marketTextFromSettings(await store.getSettings())}`);
 });
 
+bot.command('blockchaincheck', async (ctx) => {
+  if (!isOwner(ctx)) return ctx.reply('Access denied.');
+  const s = await store.getSettings();
+  if (!s.contract) return ctx.reply('Contract is not set yet.');
+  const result = await scanBlockchainToken(s.contract, s.chain).catch(err => ({ ok: false, text: `🔴 Blockchain check failed: ${err.message}` }));
+  await ctx.reply(result.text, { disable_web_page_preview: true });
+});
+
 bot.command('autocontract', async (ctx) => {
   if (!isOwner(ctx)) return ctx.reply('Access denied.');
   const raw = ctx.message.text.replace('/autocontract', '').trim();
@@ -705,6 +900,15 @@ ${result.ok ? 'Market data updated.' : 'Market data not found yet: ' + result.re
 });
 
 
+bot.action('admin_blockchain_check', async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
+  await ctx.answerCbQuery('Checking blockchain API...');
+  const s = await store.getSettings();
+  if (!s.contract) return ctx.reply('Contract is not set yet.', adminKeyboard());
+  const result = await scanBlockchainToken(s.contract, s.chain).catch(err => ({ ok: false, text: `🔴 Blockchain check failed: ${err.message}` }));
+  await ctx.reply(result.text, { ...adminKeyboard(), disable_web_page_preview: true });
+});
+
 bot.action('admin_security_check', async ctx => {
   if (!isOwner(ctx)) return ctx.answerCbQuery('Access denied');
   await ctx.answerCbQuery('Checking...');
@@ -808,6 +1012,8 @@ async function basicSecurityCheck() {
   lines.push(`Detected type: ${detected.type}`);
   lines.push(`Chain: ${s.chain || detected.chain || '—'}`);
   lines.push(`Contract: ${shortContract(s.contract)}`);
+  const bc = await scanBlockchainToken(s.contract, s.chain).catch(err => ({ ok: false, text: `Blockchain RPC: 🔴 ${err.message}` }));
+  lines.push('', bc.text);
   let pair = null;
   try { pair = await fetchPairBySettings(s); } catch (_) {}
   if (pair) {
@@ -843,10 +1049,19 @@ async function holdersInfo() {
   lines.push(`Contract: ${shortContract(s.contract)}`);
   lines.push(`Chain: ${s.chain || '—'}`);
   lines.push('');
-  lines.push('Automatic holder count depends on blockchain explorer APIs.');
-  lines.push('Next step: add API keys for the chain you launch on, then this section will show live holders.');
+  const scan = await scanBlockchainToken(s.contract, s.chain).catch(() => null);
+  const fresh = await store.getSettings();
+  if (fresh.top_holders) {
+    lines.push('Top holder accounts from Solana RPC:');
+    lines.push(fresh.top_holders);
+  } else if (fresh.token_supply) {
+    lines.push(`Total supply from blockchain RPC: ${fresh.token_supply}`);
+    lines.push('Exact holder count requires a chain explorer/API key on most EVM networks.');
+  } else {
+    lines.push('Holder data is not available yet for this chain/API.');
+  }
   lines.push('');
-  lines.push('For now, price/liquidity/volume are already handled through DEXScreener.');
+  lines.push('Price/liquidity/volume are handled through DEXScreener.');
   return lines.join('\n');
 }
 
@@ -871,7 +1086,7 @@ function startPriceLoop() {
   botUsername = me.username;
   await bot.launch({ dropPendingUpdates: true });
   startPriceLoop();
-  console.log('TRINTOPE Bot v3.3.0-smart-contract is running.');
+  console.log('TRINTOPE Bot v3.4.0-real-apis is running.');
   console.log('Bot username:', botUsername);
   console.log('Group silent mode:', GROUP_SILENT_MODE);
   console.log('Owner configured:', OWNER_ID ? 'yes' : 'no');
